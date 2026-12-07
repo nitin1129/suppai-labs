@@ -8,7 +8,10 @@ from mongomock_motor import AsyncMongoMockClient
 
 from app import db as dbmod
 from app.main import app
-from app.security import create_access_token, hash_password, local_today
+import jwt
+
+from app.config import get_settings
+from app.security import create_access_token, hash_password, local_today, now
 from app.services import storage as storagemod
 
 ADDRESS = {"line1": "Main Road", "city": "Ranchi", "state": "Jharkhand", "pincode": "834001"}
@@ -70,6 +73,7 @@ class FakeBucket:
 async def client(tmp_path):
     mock = AsyncMongoMockClient()["test"]
     dbmod.set_database(None, mock)  # no client → transactions disabled
+    await dbmod.ensure_indexes(mock)
     storagemod.set_storage(storagemod.GridFSStorage(FakeBucket()))
     await mock.admin_users.insert_one({"_id": "admin1", "email": "admin@suppai.in", "password_hash": hash_password("adminpass123")})
     await mock.catalog_tests.insert_one({"_id": "THY-3", "name": "Thyroid Profile", "parameters": 3, "price": 399, "mrp": 600,
@@ -77,6 +81,12 @@ async def client(tmp_path):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         c.db = mock
         yield c
+
+
+def member_token(member_id: str) -> str:
+    """Signed like the main SuppAI app signs member tokens."""
+    s = get_settings()
+    return jwt.encode({"sub": member_id, "role": "member", "exp": now() + timedelta(hours=1)}, s.member_jwt_secret, algorithm="HS256")
 
 
 def bearer(token):
@@ -115,9 +125,9 @@ async def accept_and_login(client, app_id) -> str:
     body = r.json()
     assert body["username"] == "apex.diagnostics.ops" and "password" not in body
 
-    # Can't log in before setting a password.
+    # Can't log in before setting a password (same answer as a wrong password).
     r = await client.post("/auth/lab/login", json={"username": "apex.diagnostics.ops", "password": "anything"})
-    assert r.status_code == 403
+    assert r.status_code == 401
 
     invite = await client.db.notifications.find_one({"template": "lab_invite"})
     token = invite["data"]["link"].split("token=")[1]
@@ -138,10 +148,10 @@ async def test_full_flow(client):
     lab_token = await accept_and_login(client, app_id)
     lab_id = (await client.get("/lab/me", headers=bearer(lab_token))).json()["lab"]["id"]
 
-    member = create_access_token("member42", "member")
+    member = member_token("member42")
     r = await client.get("/tests?pincode=834001", headers=bearer(member))
     assert r.json()[0]["labs"][0]["lab_id"] == lab_id
-    assert (await client.get("/tests?pincode=110001", headers=bearer(member))).json()[0]["labs"] == []
+    assert (await client.get("/tests?pincode=110001", headers=bearer(member))).json() == []
 
     tomorrow = local_today() + timedelta(days=1)
     order = {
@@ -189,7 +199,7 @@ async def test_isolation_and_rules(client):
 
     # Another lab's token can't see this lab's orders.
     other = create_access_token("u2", "lab", lab_id="some-other-lab")
-    member = create_access_token("member42", "member")
+    member = member_token("member42")
     day = local_today() + timedelta(days=2)
 
     # Paused date can't be booked.
@@ -197,14 +207,15 @@ async def test_isolation_and_rules(client):
     order = {
         "lab_id": lab_id, "test_code": "THY-3", "pincode": "834002", "home_collection": False,
         "patient": {"name": "A", "age": 30, "gender": "M", "mobile": "9123456780"},
-        "slot_date": day.isoformat(), "slot_time": "10:00", "payment_method": "online",
+        "slot_date": day.isoformat(), "slot_time": "10:00", "payment_method": "cash",
     }
     assert (await client.post("/orders", json=order, headers=bearer(member))).status_code == 409
     order["slot_date"] = (day + timedelta(days=1)).isoformat()
     oid = (await client.post("/orders", json=order, headers=bearer(member))).json()["id"]
 
-    assert (await client.patch(f"/lab/orders/{oid}/status", json={"to": "confirmed"}, headers=bearer(other))).status_code == 404
-    assert (await client.get(f"/orders/{oid}", headers=bearer(create_access_token("someone", "member")))).status_code == 404
+    # A token for a lab that doesn't exist (or is suspended) is refused outright.
+    assert (await client.patch(f"/lab/orders/{oid}/status", json={"to": "confirmed"}, headers=bearer(other))).status_code == 403
+    assert (await client.get(f"/orders/{oid}", headers=bearer(member_token("someone")))).status_code == 404
     assert (await client.get("/lab/orders", headers=bearer(member))).status_code == 403
 
     # Member can cancel before collection.

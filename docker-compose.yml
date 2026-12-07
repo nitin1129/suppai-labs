@@ -1,0 +1,11 @@
+# Runs the API on port 8000. MongoDB is external (Atlas); put MONGO_URI and the rest in .env.
+services:
+  api:
+    build: .
+    image: suppai-labs:latest
+    env_file: .env
+    environment:
+      TRUST_PROXY: "true"
+    ports:
+      - "127.0.0.1:8000:8000"   # only reachable through Nginx on the same server
+    restart: unless-stopped

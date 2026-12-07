@@ -54,6 +54,21 @@ class GridFSStorage:
         return f"{s.public_base_url}/files/{quote(key)}?e={expires}&s={sign(key, expires)}"
 
 
+async def read_upload(file, max_mb: int) -> bytes:
+    """Reads an upload in chunks and stops as soon as it passes the size limit."""
+    from fastapi import HTTPException, status
+
+    limit, chunks, size = max_mb * 1024 * 1024, [], 0
+    while chunk := await file.read(1024 * 1024):
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, f"File is larger than {max_mb} MB")
+        chunks.append(chunk)
+    if size == 0:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "File is empty")
+    return b"".join(chunks)
+
+
 _storage: GridFSStorage | None = None
 
 
