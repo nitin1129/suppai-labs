@@ -3,7 +3,7 @@
 The applicant has no account yet, so a draft is protected by a draft token returned when it is created.
 The frontend keeps it (e.g. in localStorage) and sends it as the X-Draft-Token header.
 """
-from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, status
 
 from app.config import get_settings
 from app.db import get_db
@@ -16,12 +16,14 @@ from app.schemas import (
     ApplicationStatus,
 )
 from app.security import new_token, now, sha256
-from app.services.common import new_id, next_number
-from app.services.storage import get_storage
+from app.deps import rate_limit
+from app.services.common import new_id, next_number, notify
+from app.services.storage import get_storage, read_upload
 
 router = APIRouter(prefix="/labs/applications", tags=["Lab application"])
 
-ALLOWED_TYPES = {"application/pdf", "image/jpeg", "image/png"}
+# Content type → how the file must start. The browser's claimed type alone is not trusted.
+ALLOWED_TYPES = {"application/pdf": b"%PDF", "image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG"}
 
 
 async def _load(app_id: str, draft_token: str | None) -> dict:
@@ -38,7 +40,7 @@ def _public(app: dict) -> dict:
     return out
 
 
-@router.post("", status_code=status.HTTP_201_CREATED)
+@router.post("", status_code=status.HTTP_201_CREATED, dependencies=[Depends(rate_limit("apply", 10, 3600))])
 async def create_application(body: ApplicationDraft):
     token = new_token()
     doc = {
@@ -73,7 +75,8 @@ async def save_steps(app_id: str, body: ApplicationDraft, x_draft_token: str | N
     return _public(await get_db().lab_applications.find_one({"_id": app_id}))
 
 
-@router.post("/{app_id}/documents", status_code=status.HTTP_201_CREATED)
+@router.post("/{app_id}/documents", status_code=status.HTTP_201_CREATED,
+             dependencies=[Depends(rate_limit("upload", 60, 3600))])
 async def upload_document(
     app_id: str,
     kind: str = Form(...),
@@ -85,11 +88,18 @@ async def upload_document(
         raise HTTPException(status.HTTP_409_CONFLICT, "Documents can no longer be changed")
     if kind not in DOCUMENT_KINDS:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Unknown document kind: {kind}")
-    if file.content_type not in ALLOWED_TYPES:
+    s = get_settings()
+    docs = app.get("documents", [])
+    if kind == "other" and sum(d["kind"] == "other" for d in docs) >= s.max_other_documents:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"At most {s.max_other_documents} 'other' documents")
+    if len(docs) >= s.max_documents_per_application and not any(d["kind"] == kind for d in docs if kind != "other"):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Too many documents on this application")
+    magic = ALLOWED_TYPES.get(file.content_type or "")
+    if magic is None:
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Upload a PDF, JPEG or PNG")
-    data = await file.read()
-    if len(data) > get_settings().max_upload_mb * 1024 * 1024:
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "File is too large")
+    data = await read_upload(file, s.max_upload_mb)
+    if not data.startswith(magic):
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "The file's contents don't match its type")
 
     storage = get_storage()
     key = await storage.save(f"kyc/{app_id}", file.filename or kind, data, file.content_type)
@@ -124,8 +134,11 @@ async def submit_application(app_id: str, x_draft_token: str | None = Header(Non
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, {"message": "Application is incomplete", "missing": missing})
 
     reference = app.get("reference") or f"SA-LAB-{await next_number(get_db(), 'lab_application')}"
-    await get_db().lab_applications.update_one(
-        {"_id": app_id},
+    result = await get_db().lab_applications.update_one(
+        {"_id": app_id, "status": app["status"]},
         {"$set": {"status": ApplicationStatus.submitted.value, "reference": reference, "submitted_at": now(), "updated_at": now()}},
     )
+    if result.modified_count == 0:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Application was changed meanwhile. Refresh and try again.")
+    await notify(get_db(), {"email": app["centre"]["official_email"]}, "lab_application_submitted", {"reference": reference})
     return {"id": app_id, "reference": reference, "status": ApplicationStatus.submitted.value}

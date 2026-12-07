@@ -2,7 +2,7 @@ import re
 from datetime import date, datetime
 from enum import Enum
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 PINCODE = r"^[1-9][0-9]{5}$"
 PAN = r"^[A-Z]{5}[0-9]{4}[A-Z]$"
@@ -10,9 +10,6 @@ GSTIN = r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$"
 IFSC = r"^[A-Z]{4}0[A-Z0-9]{6}$"
 MOBILE = r"^[6-9][0-9]{9}$"
 HHMM = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
-
-
-
 
 
 # ---------- Application statuses ----------
@@ -94,6 +91,13 @@ class ServiceSettlement(BaseModel):
     pincodes_covered: list[str] = Field(min_length=1)
     opening_hours: list[OpeningHours] = Field(min_length=1)
     bank: BankDetails
+
+    @model_validator(mode="after")
+    def opens_before_closes(self):
+        for h in self.opening_hours:
+            if h.opens >= h.closes:
+                raise ValueError(f"day {h.day}: opens must be before closes")
+        return self
 
     @field_validator("pincodes_covered")
     @classmethod
@@ -202,6 +206,92 @@ class OrderCreate(BaseModel):
     slot_date: date
     slot_time: str = Field(pattern=HHMM)
     payment_method: PaymentMethod
+    # Where booking updates go. Mobile defaults to the patient's mobile.
+    contact_mobile: str | None = Field(default=None, pattern=MOBILE)
+    contact_email: EmailStr | None = None
+
+    @field_validator("test_code")
+    @classmethod
+    def upper_code(cls, v):
+        return v.strip().upper()
+
+
+class PaymentVerify(BaseModel):
+    razorpay_order_id: str
+    razorpay_payment_id: str
+    razorpay_signature: str
+
+
+# ---------- Lab: tests & prices, service settings ----------
+
+TEST_CODE = r"^[A-Z0-9][A-Z0-9\-]{1,29}$"
+
+
+class LabTestIn(BaseModel):
+    code: str = Field(description="e.g. THY-3. Use the SuppAI catalogue code so members can compare labs.")
+    name: str = Field(min_length=2, max_length=150)
+    parameters: int = Field(ge=1, le=500)
+    price: int = Field(ge=1, description="Lab's own price in rupees")
+    mrp: int | None = Field(default=None, ge=1)
+    fasting: bool = False
+    sample_type: str = Field(min_length=2, max_length=60, description="blood, urine, swab…")
+    report_hours: int = Field(ge=1, le=24 * 30, description="Hours from collection to report")
+    home_collection: bool = True
+    active: bool = True
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def norm_code(cls, v):
+        v = v.strip().upper() if isinstance(v, str) else v
+        if not re.match(TEST_CODE, v or ""):
+            raise ValueError("code must be 2-30 letters, digits or dashes")
+        return v
+
+    @model_validator(mode="after")
+    def mrp_not_below_price(self):
+        if self.mrp is not None and self.mrp < self.price:
+            raise ValueError("mrp cannot be lower than price")
+        return self
+
+
+class LabTestPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    parameters: int | None = Field(default=None, ge=1, le=500)
+    price: int | None = Field(default=None, ge=1)
+    mrp: int | None = Field(default=None, ge=1)
+    fasting: bool | None = None
+    sample_type: str | None = Field(default=None, min_length=2, max_length=60)
+    report_hours: int | None = Field(default=None, ge=1, le=24 * 30)
+    home_collection: bool | None = None
+    active: bool | None = None
+
+
+class ServiceAreasUpdate(BaseModel):
+    pincodes: list[str] = Field(min_length=1, max_length=500)
+
+    @field_validator("pincodes")
+    @classmethod
+    def check(cls, v):
+        bad = [p for p in v if not re.match(PINCODE, p)]
+        if bad:
+            raise ValueError(f"invalid pincodes: {', '.join(bad)}")
+        return sorted(set(v))
+
+
+class OpeningHoursUpdate(BaseModel):
+    opening_hours: list[OpeningHours] = Field(min_length=1, max_length=21)
+
+    @model_validator(mode="after")
+    def opens_before_closes(self):
+        for h in self.opening_hours:
+            if h.opens >= h.closes:
+                raise ValueError(f"day {h.day}: opens must be before closes")
+        return self
+
+
+class LabSettingsPatch(BaseModel):
+    home_collection: bool | None = None
+    slot_capacity: int | None = Field(default=None, ge=1, le=100, description="Bookings allowed per slot")
 
 
 class StatusChange(BaseModel):

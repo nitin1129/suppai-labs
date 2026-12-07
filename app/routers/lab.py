@@ -1,5 +1,7 @@
 """Lab dashboard (/lab). Every query is scoped by lab_id taken from the token, never from the request."""
-from collections import Counter
+import calendar as cal
+import re
+from collections import Counter, defaultdict
 from datetime import date
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
@@ -8,10 +10,10 @@ from app.config import get_settings
 from app.db import get_db
 from app.deps import Principal, current_lab
 from app.schemas import FORWARD_FLOW, LeaveRequest, OrderStatus, StatusChange
-from app.security import local_now, local_today, now
+from app.security import local_today, now
 from app.services import orders as flow
-from app.services.common import new_id
-from app.services.storage import get_storage
+from app.services.common import audit, new_id, notify
+from app.services.storage import get_storage, read_upload
 
 router = APIRouter(prefix="/lab", tags=["Lab dashboard"])
 
@@ -66,13 +68,10 @@ async def list_orders(
         query["status"] = status_.value
     if date_:
         query["slot_date"] = date_.isoformat()
+    if q and q.strip():
+        rx = {"$regex": re.escape(q.strip()[:100]), "$options": "i"}
+        query["$or"] = [{"reference": rx}, {"patient.name": rx}, {"test.name": rx}, {"test.code": rx}]
     orders = [o async for o in get_db().orders.find(query).sort([("slot_date", -1), ("slot_time", -1)]).limit(500)]
-    if q:
-        needle = q.lower()
-        orders = [
-            o for o in orders
-            if needle in o["reference"].lower() or needle in o["patient"]["name"].lower() or needle in o["test"]["name"].lower()
-        ]
     return [flow.order_out(o) for o in orders]
 
 
@@ -85,24 +84,67 @@ async def change_status(order_id: str, body: StatusChange, lab: Principal = Depe
 
 @router.post("/orders/{order_id}/report")
 async def upload_report(order_id: str, file: UploadFile = File(...), lab: Principal = Depends(current_lab)):
+    """Upload while the order is in lab, or replace a published report (the member is told it was updated)."""
+    db = get_db()
     order = await _order(lab, order_id)
-    if order["status"] != OrderStatus.in_lab.value:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Reports can be uploaded only while the order is in lab")
+    published = order["status"] == OrderStatus.result_published.value
+    if order["status"] != OrderStatus.in_lab.value and not published:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Reports can be uploaded once the order is in lab")
     if file.content_type != "application/pdf":
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Upload the report as a PDF")
-    data = await file.read()
+    data = await read_upload(file, get_settings().max_upload_mb)
     if not data.startswith(b"%PDF"):
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "File is not a valid PDF")
-    if len(data) > get_settings().max_upload_mb * 1024 * 1024:
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "File is too large")
     storage = get_storage()
     key = await storage.save(f"reports/{lab.lab_id}/{order_id}", file.filename or "report.pdf", data, "application/pdf")
-    if order.get("report_key"):  # re-upload replaces the earlier PDF
-        await storage.delete(order["report_key"])
-    await get_db().orders.update_one(
+    await db.orders.update_one(
         {"_id": order_id}, {"$set": {"report_key": key, "report_uploaded_at": now(), "report_uploaded_by": lab.id}}
     )
+    if order.get("report_key"):  # re-upload replaces the earlier PDF
+        await storage.delete(order["report_key"])
+    if published:
+        await db.order_events.insert_one(
+            {"_id": new_id(), "order_id": order_id, "status": "report_updated", "at": now(), "by": f"lab_user:{lab.id}"}
+        )
+        await audit(db, f"lab_user:{lab.id}", "report.replaced", order_id)
+        await notify(db, flow.member_contact(order), "order_report_updated",
+                     {"reference": order["reference"], "test": order["test"]["name"], "lab": order.get("lab_name")})
     return {"id": order_id, "has_report": True}
+
+
+@router.post("/orders/{order_id}/cash-refunded")
+async def mark_cash_refunded(order_id: str, lab: Principal = Depends(current_lab)):
+    """The lab handed the cash back for a cancelled, cash-paid order."""
+    db = get_db()
+    order = await _order(lab, order_id)
+    if order["payment"].get("refund_status") != "manual_pending":
+        raise HTTPException(status.HTTP_409_CONFLICT, "This order has no cash refund pending")
+    await db.orders.update_one({"_id": order_id}, {"$set": {"payment.refund_status": "processed",
+                                                            "payment.refunded_at": now(), "payment.refunded_by": lab.id}})
+    await audit(db, f"lab_user:{lab.id}", "order.cash_refunded", order_id)
+    await notify(db, flow.member_contact(order), "refund_processed", {"reference": order["reference"]})
+    return flow.order_out(await db.orders.find_one({"_id": order_id}))
+
+
+@router.get("/calendar")
+async def calendar(month: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$", description="YYYY-MM"),
+                   lab: Principal = Depends(current_lab)):
+    """Orders per day for one month, by stage, plus the paused dates."""
+    db = get_db()
+    y, m = map(int, month.split("-"))
+    first, last = date(y, m, 1), date(y, m, cal.monthrange(y, m)[1])
+    rng = {"$gte": first.isoformat(), "$lte": last.isoformat()}
+    per_day: dict[str, Counter] = defaultdict(Counter)
+    async for o in db.orders.find({"lab_id": lab.lab_id, "slot_date": rng}, {"slot_date": 1, "status": 1}):
+        per_day[o["slot_date"]][o["status"]] += 1
+    paused = {l["date"]: l.get("reason") async for l in db.lab_leave.find({"lab_id": lab.lab_id, "date": rng})}
+    days = []
+    for n in range(1, last.day + 1):
+        d = date(y, m, n).isoformat()
+        c = per_day.get(d, Counter())
+        days.append({"date": d, "total": sum(v for k, v in c.items() if k != OrderStatus.cancelled.value),
+                     "by_status": dict(c), "paused": d in paused, "pause_reason": paused.get(d)})
+    return {"month": month, "days": days}
 
 
 @router.get("/leave")
